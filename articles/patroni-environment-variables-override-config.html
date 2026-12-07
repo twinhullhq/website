@@ -1,0 +1,177 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>Stray PATRONI_* environment variables silently override patroni.yml · Twinhull</title>
+<meta name="description" content="Any PATRONI_* variable in the environment Patroni started with beats patroni.yml, survives a reload, and is never logged. Where they come from, a one-minute check, and the fix.">
+<link rel="canonical" href="https://twinhullhq.com/articles/patroni-environment-variables-override-config.html">
+<meta property="og:type" content="article">
+<meta property="og:title" content="Stray PATRONI_* environment variables silently override patroni.yml">
+<meta property="og:description" content="Any PATRONI_* variable in the environment Patroni started with beats patroni.yml, survives a reload, and is never logged. Where they come from, a one-minute check, and the fix.">
+<meta property="og:url" content="https://twinhullhq.com/articles/patroni-environment-variables-override-config.html">
+<meta property="og:site_name" content="Twinhull">
+<meta name="twitter:card" content="summary">
+<link rel="icon" href="../assets/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="../assets/style.css">
+
+<script type="application/ld+json">{"@context": "https://schema.org", "@type": "TechArticle", "headline": "Stray PATRONI_* environment variables silently override patroni.yml", "description": "Any PATRONI_* variable in the environment Patroni started with beats patroni.yml, survives a reload, and is never logged. Where they come from, a one-minute check, and the fix.", "datePublished": "2026-12-07", "dateModified": "2026-12-07", "author": {"@type": "Organization", "name": "Twinhull", "url": "https://twinhullhq.com"}, "publisher": {"@type": "Organization", "name": "Twinhull", "url": "https://twinhullhq.com"}, "mainEntityOfPage": "https://twinhullhq.com/articles/patroni-environment-variables-override-config.html"}</script>
+<script src="../assets/signup.js" defer></script>
+<script defer src="https://static.cloudflareinsights.com/beacon.min.js" data-cf-beacon='{"token": "895a105ff7c147bf91e21e153cd2d2c0"}'></script>
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<header class="site-header">
+  <div class="wrap">
+    <a class="brand" href="../index.html"><img src="../assets/logo.svg" alt="" width="30" height="30">Twinhull</a>
+    <nav class="nav" aria-label="Main">
+<a href="../index.html">Kit</a>
+<a href="../sample.html">Free chapter</a>
+<a href="../articles/" aria-current="page">Articles</a>
+<a href="../index.html#pricing">Pricing</a>
+    </nav>
+  </div>
+</header>
+<main id="main">
+<article class="article">
+  <div class="narrow">
+    <p class="crumbs"><a href="../articles/">Articles</a> › Troubleshooting</p>
+    <h1>Stray PATRONI_* environment variables silently override patroni.yml</h1>
+    <p class="meta">Published 7 December 2026 · 8 min read · Patroni 4.1.5, checked against the Patroni documentation and source</p>
+
+    <p class="lead">You change a setting in <code>patroni.yml</code>, reload, and nothing happens. Or a node joins the wrong cluster, logs to a directory nobody looks at, or talks to the wrong etcd. The file is correct. The cause is a <code>PATRONI_*</code> variable in the environment Patroni was started with, and Patroni gives it priority over the file without saying so. Here is how that works, where the variables come from, and a one-minute check for every node.</p>
+
+    <h2>How Patroni reads environment variables</h2>
+    <p>Patroni has three layers of configuration: the dynamic configuration in the DCS, the local YAML file, and environment variables. The <a href="https://patroni.readthedocs.io/en/latest/ENVIRONMENT.html">environment documentation</a> is explicit about which one wins:</p>
+<pre>The values set via those variables always take precedence over the ones set
+in the Patroni configuration file.</pre>
+    <p>The source shows how. At startup, <code>Config</code> collects every recognised <code>PATRONI_*</code> variable into an "environment configuration", then loads the YAML file and patches that environment configuration on top of it (<a href="https://github.com/patroni/patroni/blob/v4.1.5/patroni/config.py">patroni/config.py</a>, <code>_build_environment_configuration</code> and <code>_load_config_file</code>). Three details make this easy to miss:</p>
+    <ul>
+      <li><strong>It is silent.</strong> Patroni doesn't log which keys came from the environment. The running value is simply different from the one in the file.</li>
+      <li><strong>A reload doesn't clear it.</strong> On <code>patronictl reload</code>, <code>SIGHUP</code> or <code>POST /reload</code>, Patroni re-reads the YAML and applies the same environment configuration it captured at startup. Edit the file all you like: an overridden key keeps the environment's value until Patroni is restarted with a clean environment.</li>
+      <li><strong>The matching is generous.</strong> Besides the documented names, Patroni accepts any <code>PATRONI_&lt;SECTION&gt;_&lt;KEY&gt;</code> where the key is one of a fixed list of DCS settings (<code>HOSTS</code>, <code>HOST</code>, <code>URL</code>, <code>PROTOCOL</code>, <code>USERNAME</code>, <code>PASSWORD</code> and others). So <code>PATRONI_ETCD3_HOSTS</code> becomes <code>etcd3.hosts</code>, just like the key in your file.</li>
+    </ul>
+
+    <h2>A typical case</h2>
+    <p>The file says:</p>
+<pre>log:
+  dir: /var/log/patroni
+  level: INFO</pre>
+    <p>After an incident, Patroni was restarted by a recovery script that had <code>PATRONI_LOG_DIR=/tmp/patroni</code> exported. Every line of <code>patroni.yml</code> is right, yet <code>/var/log/patroni/patroni.log</code> stops growing at the moment of the restart. The process's environment (check 1 below) shows why:</p>
+<pre>$ sudo tr '\0' '\n' &lt; /proc/$pid/environ | grep '^PATRONI_'
+PATRONI_LOG_DIR=/tmp/patroni</pre>
+    <p>Changing the file and running <code>patronictl reload</code> does nothing, for the reason above. Only a restart without the variable brings the logs back. The same pattern applies to every setting in the table below, and most of them are worse than a missing log.</p>
+
+    <h2>The variables that hurt most</h2>
+    <p>All of these are documented in the <a href="https://patroni.readthedocs.io/en/latest/ENVIRONMENT.html">Patroni environment reference</a>. Any of them, left in the environment, replaces what <code>patroni.yml</code> says:</p>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>Variable</th><th>Overrides</th><th>What goes wrong</th></tr></thead>
+        <tbody>
+          <tr><td><code>PATRONI_SCOPE</code>, <code>PATRONI_NAMESPACE</code></td><td><code>scope</code>, <code>namespace</code></td><td>The node looks for a different cluster in the DCS. Your cluster's <code>patronictl list</code> doesn't show it.</td></tr>
+          <tr><td><code>PATRONI_NAME</code></td><td><code>name</code></td><td>The docs require the name to be unique in the cluster. A value copied from another node's environment breaks that rule.</td></tr>
+          <tr><td><code>PATRONI_ETCD3_HOSTS</code>, <code>PATRONI_ETCD_HOSTS</code>, <code>PATRONI_ETCD3_URL</code></td><td><code>etcd3.hosts</code> and friends</td><td>The node talks to a different etcd: a test cluster, or a list missing a member.</td></tr>
+          <tr><td><code>PATRONI_POSTGRESQL_DATA_DIR</code>, <code>PATRONI_POSTGRESQL_BIN_DIR</code></td><td><code>postgresql.data_dir</code>, <code>bin_dir</code></td><td>Wrong data directory, or binaries from another PostgreSQL major version.</td></tr>
+          <tr><td><code>PATRONI_RESTAPI_LISTEN</code>, <code>PATRONI_RESTAPI_CONNECT_ADDRESS</code></td><td><code>restapi.listen</code>, <code>connect_address</code></td><td>HAProxy health checks hit the wrong address. The docs warn that <code>connect_address</code> must be reachable from every node, because the leader race uses it.</td></tr>
+          <tr><td><code>PATRONI_SUPERUSER_PASSWORD</code>, <code>PATRONI_REPLICATION_PASSWORD</code>, <code>PATRONI_REWIND_PASSWORD</code></td><td><code>postgresql.authentication.*</code></td><td>Patroni uses a password that doesn't match the database. Replication breaks at the next restart, or <code>pg_rewind</code> fails at the next failover.</td></tr>
+          <tr><td><code>PATRONI_LOG_DIR</code>, <code>PATRONI_LOG_LEVEL</code></td><td><code>log.dir</code>, <code>log.level</code></td><td>Logs go to a file in another directory (the docs: 4 files of 25 MB kept by default), so the log you're reading during an incident is empty.</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p>One more: <code>PATRONI_CONFIGURATION</code> holds a whole configuration as YAML. Patroni uses it only when no configuration file was given or the file doesn't exist, but then it replaces the file entirely.</p>
+    <p>We hit the logging case while building the Twinhull kit: a <code>PATRONI_LOG_DIR</code> exported by a deploy script sent Patroni's log somewhere unexpected, while <code>patroni.yml</code> looked fine.</p>
+
+    <h2>Where the variables come from</h2>
+    <ul>
+      <li><strong>Deploy, recovery and wrapper scripts</strong> that <code>source</code> an environment file with <code>set -a</code>, which exports every variable in it, and then start Patroni directly (<code>nohup patroni patroni.yml &amp;</code>) instead of through systemd. Note that <code>systemctl start</code> does not pass your shell's environment to the service, which is one more reason to always start it that way.</li>
+      <li><strong>A shared <code>EnvironmentFile=</code></strong> in the systemd unit, used by other tools too. Someone adds <code>PATRONI_SCOPE=staging</code> for a script and the database picks it up at the next restart.</li>
+      <li><strong>The systemd manager's own environment.</strong> Per <a href="https://www.freedesktop.org/software/systemd/man/latest/systemd.exec.html">systemd.exec</a>, every service gets variables set with <code>systemctl set-environment</code> or <code>DefaultEnvironment=</code> in <code>systemd-system.conf</code>, not only those in its own unit.</li>
+      <li><strong>Starting Patroni by hand</strong> after an incident, from a shell that has <code>PATRONI_*</code> exported, or with <code>sudo -E</code>, which keeps your environment.</li>
+      <li><strong>Copied container examples.</strong> The Docker Compose example in Patroni's own repository configures nodes through these variables, and snippets like it end up in VM provisioning scripts.</li>
+    </ul>
+
+    <h2>Check every node in one minute</h2>
+    <p><strong>1. What the running process was started with.</strong> <code>/proc/&lt;pid&gt;/environ</code> shows the environment a process received when it started (<a href="https://man7.org/linux/man-pages/man5/proc_pid_environ.5.html">proc_pid_environ(5)</a>), which is exactly what Patroni read:</p>
+<pre>pid=$(systemctl show -p MainPID --value patroni)
+sudo tr '\0' '\n' &lt; /proc/$pid/environ | grep -E '^(PATRONI_|PG)'</pre>
+    <p>No output is the result you want. Any <code>PATRONI_*</code> line you didn't put there on purpose is an override. Any <code>PG*</code> line, especially <code>PGPASSWORD</code>, is the <a href="patroni-pg-rewind-password-authentication-failed.html">related pg_rewind trap</a>.</p>
+
+    <p><strong>2. Where systemd gets them.</strong></p>
+<pre>systemctl show patroni -p Environment -p EnvironmentFiles
+systemctl show-environment | grep '^PATRONI_'
+systemctl cat patroni</pre>
+    <p><code>systemctl cat</code> also prints drop-ins under <code>/etc/systemd/system/patroni.service.d/</code>, a common place for a forgotten <code>Environment=</code> line.</p>
+
+    <p><strong>3. What the configuration becomes.</strong> Patroni can print its local configuration with environment overrides applied: <code>--validate-config --print</code>, plus <code>-i</code> to ignore ports already in use on a running node. Compare a clean environment with your current shell:</p>
+<pre>diff &lt;(env -i PATH=/usr/bin:/bin /opt/patroni/bin/patroni --validate-config --print -i /etc/patroni/patroni.yml) \
+     &lt;(/opt/patroni/bin/patroni --validate-config --print -i /etc/patroni/patroni.yml)</pre>
+    <p>Any difference is a variable in your shell. That matters beyond the service: <code>patronictl</code> builds its configuration through the same code, so a <code>PATRONI_*</code> in your shell also changes what <code>patronictl</code> reads. The printed configuration contains passwords, so keep it on the terminal.</p>
+
+    <h2>The fix</h2>
+    <ol>
+      <li>Give the unit a short, explicit environment and nothing shared:
+<pre>[Service]
+User=postgres
+Environment=PATH=/opt/patroni/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=/opt/patroni/bin/patroni /etc/patroni/patroni.yml
+KillMode=process</pre>
+      Remove <code>EnvironmentFile=</code> lines that point at files other tools use. If something sets variables in the manager's environment that you can't remove, list them by name in <code>UnsetEnvironment=</code>: systemd applies it last, after every other source. Variables set with <code>systemctl set-environment</code> are removed with <code>systemctl unset-environment &lt;NAME&gt;</code>.</li>
+      <li>Keep every setting in <code>patroni.yml</code>. If a value differs per node, template the file per node instead of using variables.</li>
+      <li>Rename your own deploy variables so they can't collide: any prefix other than <code>PATRONI_</code> and <code>PG</code>. The kit uses <code>HA_</code> for this reason.</li>
+      <li>Restart, don't reload: <code>systemctl daemon-reload</code>, then <code>systemctl restart patroni</code>, one node at a time, replicas first. Repeat check 1 on each node afterwards.</li>
+    </ol>
+
+    <h2>Keep it from coming back</h2>
+    <ul>
+      <li>Run check 1 from your monitoring on every node and alert on any <code>PATRONI_</code> or <code>PG</code> line that isn't on an allowlist.</li>
+      <li>Never start Patroni from an interactive shell, even during an incident. Use <code>systemctl start patroni</code>.</li>
+      <li>After any change to deploy scripts or unit files, restart one replica and repeat the checks before rolling it out.</li>
+    </ul>
+
+    <h2>References</h2>
+    <ul>
+      <li><a href="https://patroni.readthedocs.io/en/latest/ENVIRONMENT.html">Patroni: Environment Configuration Settings</a></li>
+      <li><a href="https://patroni.readthedocs.io/en/latest/patroni_configuration.html">Patroni: configuration types and precedence</a></li>
+      <li><a href="https://github.com/patroni/patroni/blob/v4.1.5/patroni/config.py">Patroni 4.1.5 source: patroni/config.py</a></li>
+      <li><a href="https://www.freedesktop.org/software/systemd/man/latest/systemd.exec.html">systemd.exec: Environment variables in spawned processes, UnsetEnvironment=</a></li>
+      <li><a href="https://man7.org/linux/man-pages/man5/proc_pid_environ.5.html">proc_pid_environ(5)</a></li>
+      <li><a href="https://www.postgresql.org/docs/current/libpq-envars.html">PostgreSQL: libpq environment variables</a></li>
+    </ul>
+
+<div class="cta-box">
+<h3>The Twinhull kit checks this before you install</h3>
+<p><code>preflight</code> warns about exported <code>PG*</code> variables, <code>render-configs</code> refuses <code>PATRONI_*</code> names in its own settings, and the systemd units start Patroni with a clean environment.</p>
+<a class="btn btn-primary" href="../index.html">See the kit</a>
+</div>
+    <div class="signup" id="field-notes">
+  <div>
+    <h3>Twinhull field notes</h3>
+    <p class="muted">One tested Patroni fix or measurement a month, like the articles here. No spam; unsubscribe in one click.</p>
+  </div>
+  <form class="signup-form" action="https://twinhull-delivery.young-snowflake-058a.workers.dev/subscribe" method="post">
+    <label class="sr-only" for="su-email">Email address</label>
+    <input id="su-email" type="email" name="email" required autocomplete="email" maxlength="254" placeholder="you@company.com">
+    <div class="hp" aria-hidden="true"><label>Leave this empty <input type="text" name="website" tabindex="-1" autocomplete="off"></label></div>
+    <button class="btn btn-primary" type="submit">Subscribe</button>
+    <p class="signup-msg small" role="status" aria-live="polite"></p>
+  </form>
+</div>
+  </div>
+</article>
+
+</main>
+<footer class="site-footer">
+  <div class="wrap">
+    <div>© 2026 Twinhull · Tested high availability for PostgreSQL<br>
+    <span class="small">PostgreSQL is a registered trademark of the PostgreSQL Community Association. Twinhull is not affiliated with or endorsed by it.</span></div>
+    <nav aria-label="Legal">
+      <a href="../legal/terms.html">Terms</a>
+      <a href="../legal/privacy.html">Privacy</a>
+      <a href="../legal/refund.html">Refunds</a>
+      <a href="mailto:support@twinhullhq.com">support@twinhullhq.com</a>
+    </nav>
+  </div>
+</footer>
+</body>
+</html>
