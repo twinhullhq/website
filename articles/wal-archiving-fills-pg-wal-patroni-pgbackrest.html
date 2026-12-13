@@ -1,0 +1,198 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>WAL archiving filling pg_wal: the setup order that prevents it (Patroni + pgBackRest) · Twinhull</title>
+<meta name="description" content="Why pg_wal grows until PostgreSQL stops when archiving is set up in the wrong order on a Patroni cluster, how to check it in one minute, how to recover safely, and the order that avoids it.">
+<link rel="canonical" href="https://twinhullhq.com/articles/wal-archiving-fills-pg-wal-patroni-pgbackrest.html">
+<meta property="og:type" content="article">
+<meta property="og:title" content="WAL archiving filling pg_wal: the setup order that prevents it (Patroni + pgBackRest)">
+<meta property="og:description" content="Why pg_wal grows until PostgreSQL stops when archiving is set up in the wrong order on a Patroni cluster, how to check it in one minute, how to recover safely, and the order that avoids it.">
+<meta property="og:url" content="https://twinhullhq.com/articles/wal-archiving-fills-pg-wal-patroni-pgbackrest.html">
+<meta property="og:site_name" content="Twinhull">
+<meta name="twitter:card" content="summary">
+<link rel="icon" href="../assets/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="../assets/style.css">
+
+<script type="application/ld+json">{"@context": "https://schema.org", "@type": "TechArticle", "headline": "WAL archiving filling pg_wal: the setup order that prevents it (Patroni + pgBackRest)", "description": "Why pg_wal grows until PostgreSQL stops when archiving is set up in the wrong order on a Patroni cluster, how to check it in one minute, how to recover safely, and the order that avoids it.", "datePublished": "2026-12-13", "dateModified": "2026-12-13", "author": {"@type": "Organization", "name": "Twinhull", "url": "https://twinhullhq.com"}, "publisher": {"@type": "Organization", "name": "Twinhull", "url": "https://twinhullhq.com"}, "mainEntityOfPage": "https://twinhullhq.com/articles/wal-archiving-fills-pg-wal-patroni-pgbackrest.html"}</script>
+<script src="../assets/signup.js" defer></script>
+<script defer src="https://static.cloudflareinsights.com/beacon.min.js" data-cf-beacon='{"token": "895a105ff7c147bf91e21e153cd2d2c0"}'></script>
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<header class="site-header">
+  <div class="wrap">
+    <a class="brand" href="../index.html"><img src="../assets/logo.svg" alt="" width="30" height="30">Twinhull</a>
+    <nav class="nav" aria-label="Main">
+<a href="../index.html">Kit</a>
+<a href="../sample.html">Free chapter</a>
+<a href="../articles/" aria-current="page">Articles</a>
+<a href="../index.html#pricing">Pricing</a>
+    </nav>
+  </div>
+</header>
+<main id="main">
+<article class="article">
+  <div class="narrow">
+    <p class="crumbs"><a href="../articles/">Articles</a> › Backups</p>
+    <h1>WAL archiving filling pg_wal: the setup order that prevents it (Patroni + pgBackRest)</h1>
+    <p class="meta">Published 13 December 2026 · 9 min read · PostgreSQL 14–18, Patroni 4.1.5, pgBackRest 2.60, checked against the PostgreSQL, Patroni and pgBackRest documentation and source</p>
+
+    <p class="lead">A new Patroni cluster runs fine for days. Then the leader's disk fills up and PostgreSQL stops. The data directory is small; <code>pg_wal</code> is not. The usual cause is WAL archiving that was switched on before the archive behind it was ready, or that works on one node and not on the others. Here is what PostgreSQL does when archiving fails, the three setup orders that cause it, a one-minute check, a safe way out, and the order that avoids it.</p>
+
+    <h2>What PostgreSQL does when archiving fails</h2>
+    <p>With <code>archive_mode</code> on, PostgreSQL keeps every completed WAL segment in <code>pg_wal</code> until the archiver reports it archived. If the archive command keeps failing, nothing is removed. The <a href="https://www.postgresql.org/docs/current/continuous-archiving.html">continuous archiving documentation</a> is direct about the result:</p>
+<pre>The pg_wal/ directory will continue to fill with WAL segment files until
+the situation is resolved. (If the file system containing pg_wal/ fills up,
+PostgreSQL will do a PANIC shutdown. No committed transactions will be lost,
+but the database will remain offline until you free some space.)</pre>
+    <p><code>max_wal_size</code> does not protect you. The <a href="https://www.postgresql.org/docs/current/runtime-config-wal.html#GUC-MAX-WAL-SIZE">documentation</a> calls it a soft limit that WAL can exceed with "a failing <code>archive_command</code>". On a Patroni cluster the PANIC on the leader is followed by a failover, and if the new leader has the same archiving problem, its disk starts filling too.</p>
+    <p>In the PostgreSQL log, a failing command looks like this. The archiver tries each segment three times, one second apart, then waits and tries again later (<a href="https://github.com/postgres/postgres/blob/REL_18_STABLE/src/backend/postmaster/pgarch.c">pgarch.c</a>):</p>
+<pre>LOG:  archive command failed with exit code 1
+DETAIL:  The failed archive command was: pgbackrest --stanza=pg-ha archive-push pg_wal/000000010000000000000003
+WARNING:  archiving write-ahead log file "000000010000000000000003" failed too many times, will try again later</pre>
+    <p>The exact pgBackRest error above those lines depends on the cause. What matters is that it repeats, and that it is easy to miss in a busy log.</p>
+
+    <h2>Three wrong orders</h2>
+
+    <h3>1. Archiving on before the stanza exists</h3>
+    <p>Patroni starts PostgreSQL with the parameters in its configuration from the very first boot, so if <code>archive_mode</code> and <code>archive_command</code> are there, archiving starts at bootstrap. pgBackRest's <code>archive-push</code> can only write to a stanza that exists, and the <a href="https://pgbackrest.org/user-guide.html#quickstart/create-stanza">user guide</a> says <code>stanza-create</code> "must be run to initialize the stanza". By default it connects to the running database, so there is always a short window where every push fails. That is harmless for a few minutes. It becomes a disk-full incident when the installer moves on to HAProxy and keepalived and the <code>stanza-create</code> step is forgotten. We hit this one while building the Twinhull kit; it's in the <a href="../sample.html">free chapter</a>.</p>
+
+    <h3>2. archive_mode on, archive_command "to be filled in later"</h3>
+    <p><code>archive_mode</code> can only be changed with a restart, while <code>archive_command</code> only needs a reload. So it is tempting to turn the mode on at install time and add the command later. The <a href="https://www.postgresql.org/docs/current/runtime-config-wal.html#GUC-ARCHIVE-COMMAND">documentation</a> describes what happens in between:</p>
+<pre>If archive_command is an empty string (the default) while archive_mode is
+enabled (and archive_library is set to an empty string), WAL archiving is
+temporarily disabled, but the server continues to accumulate WAL segment
+files in the expectation that a command will soon be provided.</pre>
+    <p>This version is quieter than the first. Nothing is attempted, so <code>pg_stat_archiver.failed_count</code> stays at 0 and a dashboard that alerts on failures sees nothing. PostgreSQL 15 and later log <code>WARNING:  "archive_mode" enabled, yet archiving is not configured</code> (the quotes around the name were added in 17); PostgreSQL 14 logs nothing at all.</p>
+
+    <h3>3. pgBackRest configured on the first node only</h3>
+    <p>The archive command runs on whichever node is the primary. With <code>archive_mode = on</code>, replicas don't archive: per the docs, only <code>always</code> enables the archiver "during archive recovery or standby mode". So a cluster where only pg1 has a working <code>/etc/pgbackrest/pgbackrest.conf</code> archives perfectly, passes every check, and keeps doing so until the first switchover or failover. Then pg2 becomes the leader, its <code>archive-push</code> fails, and its <code>pg_wal</code> starts to grow. The same happens if the nodes have different <code>pg1-path</code> or repository settings, or if pg2 can't reach the repository host through the firewall.</p>
+    <p>This is the dangerous one, because it shows up after a failover, when everyone is looking at the failover and not at the disk.</p>
+
+    <h2>Check every node in one minute</h2>
+    <p>On the leader, as a superuser or a member of <code>pg_monitor</code>:</p>
+<pre>SHOW archive_mode;
+SHOW archive_command;
+
+SELECT archived_count, last_archived_wal, last_archived_time,
+       failed_count, last_failed_wal, last_failed_time
+FROM pg_stat_archiver;
+
+SELECT count(*) AS waiting_to_archive
+FROM pg_ls_archive_statusdir()
+WHERE name LIKE '%.ready';
+
+SELECT pg_size_pretty(sum(size)) AS pg_wal_size FROM pg_ls_waldir();</pre>
+    <ul>
+      <li><strong>Healthy:</strong> <code>last_archived_time</code> is recent, <code>last_failed_time</code> is empty or older than <code>last_archived_time</code>, and <code>waiting_to_archive</code> is a small number that doesn't grow. <code>pg_ls_archive_statusdir()</code> lists the files in <code>pg_wal/archive_status</code>; each segment waiting for the archiver has a <code>.ready</code> file there.</li>
+      <li><strong>Wrong order 1:</strong> <code>failed_count</code> rising, <code>last_archived_wal</code> empty, <code>waiting_to_archive</code> rising.</li>
+      <li><strong>Wrong order 2:</strong> <code>archive_command</code> empty, <code>failed_count</code> 0, <code>waiting_to_archive</code> rising.</li>
+    </ul>
+    <p>Then let pgBackRest test the path end to end. Its <a href="https://pgbackrest.org/command.html#command-check">check command</a> "validates that pgBackRest and the archive_command setting are configured correctly", by forcing a WAL switch and waiting for that segment to reach the repository:</p>
+<pre>sudo -u postgres pgbackrest --stanza=pg-ha --log-level-console=info check</pre>
+    <p>For wrong order 3, what matters is each replica, because that is where the next leader comes from. The honest test is a planned switchover to each node in turn, followed by <code>check</code> on the new leader. Before that, compare the configuration on every node:</p>
+<pre>for h in pg1 pg2 pg3; do echo "== $h"; ssh $h 'sudo cat /etc/pgbackrest/pgbackrest.conf | md5sum'; done</pre>
+    <p>Different checksums are not always wrong (a dedicated repository host has its own file), but every database node should have the same stanza name, the same repository settings and a <code>pg1-path</code> that matches its own data directory.</p>
+
+    <h2>Getting out of it safely</h2>
+    <ol>
+      <li><strong>Don't delete files from <code>pg_wal</code>.</strong> Segments that aren't archived yet may be the only copy of committed changes for your archive, and removing the wrong file can stop the server from starting. Free space somewhere else, or grow the volume.</li>
+      <li><strong>Fix the cause.</strong> Create the stanza if it's missing (on the database node, or on the repository host if you use one, as in the user guide), make the configuration match on every node, then run <code>check</code>.</li>
+      <li><strong>Watch it drain.</strong> Run the <code>waiting_to_archive</code> query every minute. The number should fall steadily as the archiver catches up, and PostgreSQL removes or recycles archived segments at the following checkpoints. If thousands of segments are queued, pgBackRest's <a href="https://pgbackrest.org/user-guide.html#async-archiving">asynchronous archiving</a> (<code>archive-async=y</code> with a <code>spool-path</code>) pushes them in parallel batches.</li>
+      <li><strong>Take a full backup</strong> once the queue is empty. Any period when archiving was broken is a hole you can't restore across without a backup taken after it.</li>
+    </ol>
+    <p>If the disk will fill before you can fix the cause, there are two last resorts, and both cost you point-in-time recovery:</p>
+    <ul>
+      <li><strong><code>archive-push-queue-max</code></strong> in pgbackrest.conf. Once the queue exceeds it, pgBackRest tells PostgreSQL that the WAL was archived and, in the <a href="https://pgbackrest.org/command.html">command reference's</a> words, will "<strong>DROP IT</strong>", with a warning in the PostgreSQL log. It's a deliberate safety valve: the database stays up, the archive gets a gap.</li>
+      <li><strong>An <code>archive_command</code> that does nothing</strong>, such as <code>/bin/true</code>, applied with a reload. The documentation says this "effectively disables archiving, but also breaks the chain of WAL files needed for archive recovery".</li>
+    </ul>
+    <p>After either, put the real command back, run <code>check</code>, and take a full backup immediately.</p>
+
+    <h2>The order that avoids it</h2>
+    <ol>
+      <li><strong>Install pgBackRest on every database node first</strong>, with the same <code>/etc/pgbackrest/pgbackrest.conf</code>, before Patroni bootstraps anything:
+<pre>[global]
+repo1-host=backup1
+repo1-host-user=pgbackrest
+log-level-console=info
+
+[pg-ha]
+pg1-path=/var/lib/postgresql/16/main</pre>
+      Use your own repository settings (a repository host, S3 or another object store). Test that each node reaches it as the <code>postgres</code> user.</li>
+      <li><strong>Put both archive settings in Patroni's configuration from the start</strong>, so you never need a restart to turn archiving on, and the command is never empty:
+<pre>bootstrap:
+  dcs:
+    postgresql:
+      parameters:
+        archive_mode: "on"
+        archive_command: "pgbackrest --stanza=pg-ha archive-push %p"</pre>
+      </li>
+      <li><strong>Create the stanza as soon as the leader is up</strong>, then run <code>check</code>:
+<pre>sudo -u postgres pgbackrest --stanza=pg-ha stanza-create
+sudo -u postgres pgbackrest --stanza=pg-ha check</pre>
+      Patroni's <code>bootstrap.post_bootstrap</code> script can do this automatically. Note that Patroni treats a failing post_bootstrap script as a failed bootstrap: it removes the initialize key, moves the new data directory aside and exits (<a href="https://github.com/patroni/patroni/blob/v4.1.5/patroni/ha.py">ha.py</a>, <code>cancel_initialization</code>). That is safe, but it means an unreachable repository blocks the whole bootstrap.</li>
+      <li><strong>Take the first full backup</strong>, then run the queries above and confirm <code>waiting_to_archive</code> is near 0.</li>
+      <li><strong>Switch over to every replica once</strong> with <code>patronictl switchover</code>, run <code>check</code> on each new leader, and switch back. This is the only test that catches wrong order 3 before a real failover does.</li>
+    </ol>
+    <p>If you change <code>archive_mode</code> on a running cluster instead, remember it needs a restart: <code>patronictl list -e</code> shows the nodes as pending restart until you run <code>patronictl restart</code>.</p>
+
+    <h2>Keep it from coming back</h2>
+    <ul>
+      <li>Alert on the age of <code>last_archived_time</code> and on a rising <code>.ready</code> count, not only on <code>failed_count</code>. Wrong order 2 never increments it.</li>
+      <li>Alert on <code>pg_wal</code> size or free space on its volume, separately from the data volume.</li>
+      <li>Run <code>pgbackrest check</code> after every failover, as part of the runbook, and after any change to pgbackrest.conf or the firewall.</li>
+      <li>Rehearse a restore regularly; the <a href="point-in-time-restore-patroni-pgbackrest.html">point-in-time restore procedure</a> only works if the archive has no holes.</li>
+    </ul>
+
+    <h2>References</h2>
+    <ul>
+      <li><a href="https://www.postgresql.org/docs/current/continuous-archiving.html">PostgreSQL: Continuous Archiving and Point-in-Time Recovery</a></li>
+      <li><a href="https://www.postgresql.org/docs/current/runtime-config-wal.html">PostgreSQL: Write Ahead Log settings (archive_mode, archive_command, max_wal_size)</a></li>
+      <li><a href="https://www.postgresql.org/docs/current/monitoring-stats.html#MONITORING-PG-STAT-ARCHIVER-VIEW">PostgreSQL: pg_stat_archiver</a></li>
+      <li><a href="https://www.postgresql.org/docs/current/functions-admin.html">PostgreSQL: pg_ls_waldir and pg_ls_archive_statusdir</a></li>
+      <li><a href="https://github.com/postgres/postgres/blob/REL_18_STABLE/src/backend/postmaster/pgarch.c">PostgreSQL 18 source: pgarch.c (retries and log messages)</a></li>
+      <li><a href="https://pgbackrest.org/user-guide.html">pgBackRest User Guide: configure archiving, create the stanza, check, asynchronous archiving</a></li>
+      <li><a href="https://pgbackrest.org/command.html">pgBackRest Command Reference: check, archive-push</a></li>
+      <li><a href="https://pgbackrest.org/configuration.html">pgBackRest Configuration Reference: archive-push-queue-max, archive-async, spool-path</a></li>
+      <li><a href="https://patroni.readthedocs.io/en/latest/yaml_configuration.html">Patroni: YAML configuration (bootstrap, post_bootstrap)</a></li>
+    </ul>
+
+<div class="cta-box">
+<h3>The Twinhull kit sets this up in the right order</h3>
+<p>The install chapter creates the stanza right after bootstrap, <code>preflight</code> checks that every node can reach the repository, and <code>ha-check</code> reports archiving as CRITICAL until WAL actually reaches it.</p>
+<a class="btn btn-primary" href="../index.html">See the kit</a>
+</div>
+    <div class="signup" id="field-notes">
+  <div>
+    <h3>Twinhull field notes</h3>
+    <p class="muted">One tested Patroni fix or measurement a month, like the articles here. No spam; unsubscribe in one click.</p>
+  </div>
+  <form class="signup-form" action="https://twinhull-delivery.young-snowflake-058a.workers.dev/subscribe" method="post">
+    <label class="sr-only" for="su-email">Email address</label>
+    <input id="su-email" type="email" name="email" required autocomplete="email" maxlength="254" placeholder="you@company.com">
+    <div class="hp" aria-hidden="true"><label>Leave this empty <input type="text" name="website" tabindex="-1" autocomplete="off"></label></div>
+    <button class="btn btn-primary" type="submit">Subscribe</button>
+    <p class="signup-msg small" role="status" aria-live="polite"></p>
+  </form>
+</div>
+  </div>
+</article>
+
+</main>
+<footer class="site-footer">
+  <div class="wrap">
+    <div>© 2026 Twinhull · Tested high availability for PostgreSQL<br>
+    <span class="small">PostgreSQL is a registered trademark of the PostgreSQL Community Association. Twinhull is not affiliated with or endorsed by it.</span></div>
+    <nav aria-label="Legal">
+      <a href="../legal/terms.html">Terms</a>
+      <a href="../legal/privacy.html">Privacy</a>
+      <a href="../legal/refund.html">Refunds</a>
+      <a href="mailto:support@twinhullhq.com">support@twinhullhq.com</a>
+    </nav>
+  </div>
+</footer>
+</body>
+</html>

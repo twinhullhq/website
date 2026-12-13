@@ -93,6 +93,7 @@ sudo -u postgres psql -c "select pg_is_in_recovery()"</pre>
 </ul>
 <h2>Rehearse it before you need it</h2>
 <p>The first time you run this should not be during an incident, with someone waiting for the table to come back. Rehearse monthly in a lab cluster: write rows, drop the table, restore, count.</p>
+<p>A restore can only reach as far as the WAL archive goes without a gap. If archiving was ever broken, for example after a failover to a node without a working pgBackRest configuration, see <a href="wal-archiving-fills-pg-wal-patroni-pgbackrest.html">WAL archiving filling pg_wal: the setup order that prevents it</a>.</p>
 
 
 <div class="cta-box">
