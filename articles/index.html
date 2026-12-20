@@ -43,6 +43,7 @@
 </section>
 <section style="padding-top:8px">
   <div class="narrow grid">
+    <div class="card"><span class="tag">High availability</span><h3><a href="keepalived-vip-split-brain-patroni.html">keepalived VIP and split-brain with Patroni: what happens during a network partition</a></h3><p>Why two nodes can hold the same VIP, when that is harmless with Patroni and when it is not, the safe configuration, and a staging drill.</p></div>
     <div class="card"><span class="tag">Backups</span><h3><a href="wal-archiving-fills-pg-wal-patroni-pgbackrest.html">WAL archiving filling pg_wal: the setup order that prevents it</a></h3><p>Three ways archiving gets set up in the wrong order on a Patroni cluster, a one-minute check, a safe way out, and the right order.</p></div>
     <div class="card"><span class="tag">Troubleshooting</span><h3><a href="patroni-environment-variables-override-config.html">Stray PATRONI_* environment variables silently override patroni.yml</a></h3><p>Why a setting in the file has no effect, why a reload doesn't fix it, and a one-minute check for every node.</p></div>
     <div class="card"><span class="tag">High availability</span><h3><a href="patroni-etcd-loses-quorum.html">What happens to Patroni when etcd loses quorum (measured)</a></h3><p>Lab-measured: the primary demotes itself and writes fail after 18 seconds, how recovery looks, and what failsafe_mode changes.</p></div>

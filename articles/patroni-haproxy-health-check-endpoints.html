@@ -96,6 +96,7 @@ listen replicas
 done</pre>
 <p>On a healthy three-node cluster you expect one 200 on <code>/primary</code> and two on <code>/replica</code>. Anything else, such as two primaries or no primary, is what you want to find out before an incident, not during one.</p>
 <p>During a failover there is a short window in which no node returns 200 on <code>/primary</code>. HAProxy marks all three down and the write port refuses connections until a new leader appears. Applications need a retry loop for that window.</p>
+<p>If keepalived moves a virtual IP between your HAProxy nodes, see <a href="../articles/keepalived-vip-split-brain-patroni.html">what happens to the VIP during a network partition</a>: two HAProxies can hold it at once, and checking <code>/primary</code> is what keeps that harmless.</p>
 <h2>Check the whole path, not only the endpoint</h2>
 <p>The REST API can be correct while HAProxy is misconfigured, and the other way round. The test that matters is: connect through the write port and ask the server whether it is in recovery.</p>
 <pre>psql -h 10.0.0.10 -p 5000 -Atc 'select pg_is_in_recovery()'</pre>

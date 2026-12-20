@@ -1,0 +1,202 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>keepalived VIP and split-brain with Patroni: what actually happens during a network partition · Twinhull</title>
+<meta name="description" content="Why two nodes can hold the same keepalived VIP during a network partition, when that is harmless with Patroni and when it is a real split-brain, the configuration that keeps it safe, and how to test it.">
+<link rel="canonical" href="https://twinhullhq.com/articles/keepalived-vip-split-brain-patroni.html">
+<meta property="og:type" content="article">
+<meta property="og:title" content="keepalived VIP and split-brain with Patroni: what actually happens during a network partition">
+<meta property="og:description" content="Why two nodes can hold the same keepalived VIP during a network partition, when that is harmless with Patroni and when it is a real split-brain, the configuration that keeps it safe, and how to test it.">
+<meta property="og:url" content="https://twinhullhq.com/articles/keepalived-vip-split-brain-patroni.html">
+<meta property="og:site_name" content="Twinhull">
+<meta name="twitter:card" content="summary">
+<link rel="icon" href="../assets/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="../assets/style.css">
+
+<script type="application/ld+json">{"@context": "https://schema.org", "@type": "TechArticle", "headline": "keepalived VIP and split-brain with Patroni: what actually happens during a network partition", "description": "Why two nodes can hold the same keepalived VIP during a network partition, when that is harmless with Patroni and when it is a real split-brain, the configuration that keeps it safe, and how to test it.", "datePublished": "2026-12-20", "dateModified": "2026-12-20", "author": {"@type": "Organization", "name": "Twinhull", "url": "https://twinhullhq.com"}, "publisher": {"@type": "Organization", "name": "Twinhull", "url": "https://twinhullhq.com"}, "mainEntityOfPage": "https://twinhullhq.com/articles/keepalived-vip-split-brain-patroni.html"}</script>
+<script src="../assets/signup.js" defer></script>
+<script defer src="https://static.cloudflareinsights.com/beacon.min.js" data-cf-beacon='{"token": "895a105ff7c147bf91e21e153cd2d2c0"}'></script>
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<header class="site-header">
+  <div class="wrap">
+    <a class="brand" href="../index.html"><img src="../assets/logo.svg" alt="" width="30" height="30">Twinhull</a>
+    <nav class="nav" aria-label="Main">
+<a href="../index.html">Kit</a>
+<a href="../sample.html">Free chapter</a>
+<a href="../articles/" aria-current="page">Articles</a>
+<a href="../index.html#pricing">Pricing</a>
+    </nav>
+  </div>
+</header>
+<main id="main">
+<article class="article">
+  <div class="narrow">
+    <p class="crumbs"><a href="../articles/">Articles</a> › High availability</p>
+    <h1>keepalived VIP and split-brain with Patroni: what actually happens during a network partition</h1>
+    <p class="meta">Published 20 December 2026 · 9 min read · keepalived 2.4, Patroni 4.1.5, checked against the keepalived.conf manual and source, and the Patroni documentation</p>
+
+    <p class="lead">Cut the network between your nodes and, a few seconds later, two machines hold the same virtual IP. That is not a keepalived bug. VRRP has no quorum, so every node that stops hearing the master promotes itself. Whether that is a harmless blip or a real split-brain depends on one thing: what the VIP points at. Here is what keepalived does during a partition, when two VIP owners are safe with Patroni and when they are not, the configuration that keeps it safe, and how to test it on staging.</p>
+
+    <h2>VRRP has no quorum</h2>
+    <p>keepalived implements VRRP. The master sends an advert every <code>advert_int</code> seconds (default 1). A backup that hears nothing for the master down interval becomes master and adds the VIP to its interface. The <a href="https://github.com/acassen/keepalived/blob/v2.4.3/doc/man/man5/keepalived.conf.5.in">keepalived.conf manual</a> gives that interval as "3 * advert_int + skew_time", with an example: with <code>advert_int 1</code> and priority 128, a backup waits about 3.5 seconds before taking over. The skew is smaller for higher priorities, which is why the highest-priority backup normally wins the race.</p>
+    <p>There is no vote and no majority. A node decides alone, from the adverts it can hear. So in a partition:</p>
+    <ul>
+      <li>The master, on its side, hears no higher-priority advert and stays master.</li>
+      <li>On the other side, the highest-priority backup hears nothing, waits out the timer, and becomes master too.</li>
+      <li>Both now hold the VIP and both send gratuitous ARPs for it. Clients and switches send traffic to whichever MAC address they learned last.</li>
+    </ul>
+    <p>This also happens without any real partition. Anything that stops VRRP adverts, and only them, gives you two masters while every other kind of traffic flows normally. More on that below, because it is the more common case.</p>
+
+    <h2>When the partition heals</h2>
+    <p>As soon as the two masters hear each other again, the one with the lower priority receives a higher-priority advert and drops to BACKUP. The higher one stays master. keepalived logs each change in the system journal, as <code>(VI_1) Entering MASTER STATE</code> and <code>(VI_1) Entering BACKUP STATE</code> (<a href="https://github.com/acassen/keepalived/blob/v2.4.3/keepalived/vrrp/vrrp.c">vrrp.c</a>).</p>
+    <p>The leftover problem is ARP caches. If the last gratuitous ARP a client saw came from the node that just stepped down, the client keeps sending to it. keepalived has settings for exactly this. The manual describes <code>higher_prio_send_advert</code> as a way "to get around the problem of their having been two simultaneous masters, and the last GARP messages seen were from us": the node stepping down sends one more advert first, and the winner, configured with <code>garp_lower_prio_repeat</code>, answers with a fresh set of gratuitous ARPs. <code>garp_master_refresh</code> makes the master repeat its gratuitous ARPs at a fixed interval for as long as it is master (the default is 0, no refresh). Note that <code>vrrp_strict</code> forbids both <code>higher_prio_send_advert</code> and gratuitous ARP repeats.</p>
+    <p>Connections that were open through the node that stepped down break when the VIP moves. Applications see a reset and must reconnect, exactly as after a failover.</p>
+
+    <h2>What the VIP points at decides everything</h2>
+    <p>Two machines holding one IP only becomes a database split-brain if both can accept writes. With Patroni there are two common layouts, and they behave very differently.</p>
+
+    <h3>Layout 1: the VIP sits in front of HAProxy</h3>
+    <p>keepalived moves the VIP between HAProxy instances (on their own hosts or on the database nodes), and each HAProxy sends writes only to the server that answers 200 on Patroni's <code>/primary</code> endpoint. The <a href="https://github.com/patroni/patroni/blob/v4.1.5/docs/rest_api.rst">REST API documentation</a> says <code>/primary</code> returns 200 "only when the Patroni node is running as the primary with leader lock". There is only one leader lock, in etcd, so two HAProxies holding the VIP still send writes to one PostgreSQL server, or to none.</p>
+    <p>Patroni itself covers the database side of the partition. The <a href="https://github.com/patroni/patroni/blob/v4.1.5/docs/dcs_failsafe_mode.rst">failsafe mode documentation</a> explains that a primary that can't update the leader lock is demoted, and that "in order to avoid a split-brain, the old primary is demoted before the leader lock expires". The majority side then promotes a replica once the lock expires (<code>ttl</code>, default 30 seconds). During a partition, then:</p>
+    <ul>
+      <li>An HAProxy on the minority side finds no server answering 200 once the old primary has demoted itself, and refuses write connections. That is correct.</li>
+      <li>An HAProxy on the majority side sends writes to the new primary as soon as it answers.</li>
+      <li>In between, for up to the lock <code>ttl</code>, nobody takes writes. That window is Patroni's failover time, not keepalived's. Our <a href="how-long-does-patroni-failover-take.html">failover measurements</a> cover it.</li>
+    </ul>
+    <p>In this layout a VIP split-brain is an availability problem, not a data problem. The VIP can flap and connections can break, but writes still go to one place. Two settings in HAProxy matter here, and both are in our <a href="patroni-haproxy-health-check-endpoints.html">HAProxy health check article</a>: check <code>/primary</code> (not <code>/health</code>, which every running node passes), and use <code>on-marked-down shutdown-sessions</code> so sessions to a demoted primary are closed.</p>
+    <p>One caveat that has nothing to do with keepalived: with asynchronous replication, commits the old primary accepted after the partition started, before it demoted itself, never reached the replicas, and the promoted replica doesn't have them. Patroni's <code>synchronous_mode</code> is the usual answer when that matters.</p>
+
+    <h3>Layout 2: the VIP sits on the database nodes, with no HAProxy</h3>
+    <p>Here keepalived runs on the three PostgreSQL nodes and the VIP must follow the Patroni leader. Clients connect straight to whichever node holds it. Now two VIP owners can mean writes in two places, and the configuration decides whether that can happen.</p>
+    <p>The common mistake is a check that only asks whether PostgreSQL is running, or tracking with a weight:</p>
+<pre>vrrp_script chk_pg {
+    script "/usr/bin/pgrep -x postgres"   # wrong: replicas run postgres too
+    interval 2
+    weight -20                            # wrong: lowers priority, never removes the VIP
+}</pre>
+    <p>Weights adjust priority, and priority only counts against adverts a node can hear. In a partition the isolated node hears none, so it becomes or stays master whatever its priority. A weighted check therefore cannot keep the VIP off a node in exactly the situation you care about.</p>
+    <p>What works is a check against Patroni's <code>/primary</code> endpoint with the default weight of 0. The manual says that with weight 0 the instance "will transition to the fault state after &lt;fall&gt; consecutive failures of the script", and a VRRP instance in FAULT state releases the VIP. So only the node that holds the leader lock can hold the VIP, partition or not:</p>
+<pre>global_defs {
+    enable_script_security
+    script_user keepalived_script
+}
+
+vrrp_script chk_patroni_primary {
+    script "/usr/bin/curl -sf -o /dev/null --max-time 2 http://127.0.0.1:8008/primary"
+    interval 2
+    timeout 3
+    fall 2
+    rise 2
+    # weight 0 (the default): failing means FAULT, and the VIP is removed
+}
+
+vrrp_instance PG_VIP {
+    state BACKUP
+    interface eth0
+    virtual_router_id 51
+    priority 100              # 90 and 80 on the other nodes
+    advert_int 1
+    unicast_src_ip 10.0.0.11
+    unicast_peer {
+        10.0.0.12
+        10.0.0.13
+    }
+    virtual_ipaddress {
+        10.0.0.50/24 dev eth0
+    }
+    track_script {
+        chk_patroni_primary
+    }
+}</pre>
+    <p><code>curl -f</code> exits non-zero on any error status, including the 503 that Patroni returns on a replica or a demoted primary. Create the <code>keepalived_script</code> user first (<code>useradd -r -s /usr/sbin/nologin keepalived_script</code>). With <code>enable_script_security</code>, keepalived won't run a script as root if any part of its path is writable by a non-root user, and it won't fall back to running scripts as root. Adjust the port if your Patroni REST API doesn't listen on 8008.</p>
+    <p>There is still a short overlap to know about. The old primary releases the VIP only after it demotes and the check fails <code>fall</code> times, here about 4 seconds after its <code>/primary</code> starts returning 503. Because Patroni demotes before the lock expires and the new leader is only promoted after it expires, the two don't overlap in normal operation. If you shorten <code>ttl</code>, keep <code>interval × fall</code> well below it.</p>
+    <p>The principle is the one to remember: the leader lock decides who holds the VIP, and VRRP priority does not.</p>
+
+    <h2>Two masters without a partition: the usual causes</h2>
+    <p>Most "keepalived split-brain" reports are not partitions at all. Something drops VRRP adverts and nothing else.</p>
+    <ul>
+      <li><strong>A firewall dropping VRRP.</strong> VRRP is IP protocol 112, not TCP or UDP, so opening ports doesn't help. With firewalld, <code>firewall-cmd --permanent --add-protocol=vrrp</code> then <code>firewall-cmd --reload</code> (the <a href="https://github.com/firewalld/firewalld/blob/master/doc/xml/firewall-cmd.xml.in">firewall-cmd manual</a> accepts any protocol from <code>/etc/protocols</code>). With iptables, <code>iptables -I INPUT -p 112 -s 10.0.0.0/24 -j ACCEPT</code>, restricted to the peers' subnet.</li>
+      <li><strong>Multicast not delivered.</strong> By default adverts go to a multicast group. Many virtual and cloud networks don't deliver it. List the peers with <code>unicast_peer</code>, as in the example above; the manual describes it as for "a networking environment where multicast is not supported".</li>
+      <li><strong>Mismatched settings.</strong> Nodes with different <code>virtual_router_id</code> values, or different <code>authentication</code> blocks, ignore each other's adverts and each believes it is alone. The manual also warns that the <code>authentication</code> block was removed from the VRRPv2 standard and should be avoided except with unicast.</li>
+      <li><strong>Another cluster on the same network using the same <code>virtual_router_id</code></strong> with multicast. Give every pair on a segment its own ID.</li>
+      <li><strong>An overloaded node.</strong> If keepalived isn't scheduled in time (an overcommitted VM, heavy swapping), its adverts arrive late and the backup takes over. The manual links "thread timer expired" log messages to insufficient CPU.</li>
+    </ul>
+    <p>Also check with your provider whether a gratuitous ARP can move an IP at all on their network. Some public clouds don't allow it, and the VIP then needs the provider's own API, for example from a <code>notify_master</code> script.</p>
+
+    <h2>Check it in one minute</h2>
+    <p>On every keepalived node:</p>
+<pre>ip -br addr show dev eth0 | grep -w 10.0.0.50       # who holds the VIP right now?
+journalctl -u keepalived --since "-1h" | grep -E "Entering (MASTER|BACKUP|FAULT) STATE"
+sudo tcpdump -ni eth0 -c 5 vrrp                      # are adverts arriving here?</pre>
+    <ul>
+      <li><strong>Healthy:</strong> exactly one node shows the VIP, and the backups see adverts from it every <code>advert_int</code> in <code>tcpdump</code>.</li>
+      <li><strong>Two masters:</strong> two nodes show the VIP, and a backup sees no adverts, or adverts with a different <code>vrid</code>. Look at the firewall and multicast first.</li>
+    </ul>
+    <p>From an application host, see who answers for the VIP, and where your writes really land:</p>
+<pre>arping -I eth0 -c 3 10.0.0.50       # replies from two different MAC addresses mean two owners
+psql "host=10.0.0.50 port=5000 dbname=postgres" \
+     -c "SELECT inet_server_addr(), pg_is_in_recovery();"</pre>
+    <p>Use the port your clients use (5000 is the HAProxy write port in our examples; 5432 in layout 2). <code>pg_is_in_recovery()</code> must be <code>f</code>, and <code>inet_server_addr()</code> must match the node <code>patronictl list</code> shows as Leader.</p>
+
+    <h2>Test it on staging before production does</h2>
+    <p>The cheapest drill is to block only VRRP between two nodes, which reproduces the most common cause without touching etcd or PostgreSQL. On the current backup (10.0.0.12), drop adverts from the master (10.0.0.11):</p>
+<pre>sudo iptables -I INPUT -p 112 -s 10.0.0.11 -j DROP
+sleep 10
+ip -br addr show dev eth0 | grep -w 10.0.0.50     # this node now holds the VIP too
+journalctl -u keepalived --since "-1min" | grep STATE
+sudo iptables -D INPUT -p 112 -s 10.0.0.11 -j DROP</pre>
+    <p>While both hold the VIP, run the <code>psql</code> check above in a loop from a client. In layout 1 every answer should come from the Patroni leader, whichever HAProxy you hit. In layout 2 the replicas should already be in FAULT state, because their <code>/primary</code> check fails, so neither takes the VIP whatever happens to the adverts; if one does, the check isn't wired up. After you remove the rule, confirm that only one node holds the VIP again and that clients reach it.</p>
+    <p>Then do the real one: isolate the leader's node completely (all traffic to and from the other two), watch Patroni demote it and promote another node, and check that the VIP and the writes end up on the majority side. Write down the times, because those are your real numbers.</p>
+
+    <h2>References</h2>
+    <ul>
+      <li><a href="https://github.com/acassen/keepalived/blob/v2.4.3/doc/man/man5/keepalived.conf.5.in">keepalived.conf(5), keepalived 2.4.3: vrrp_instance, vrrp_script, nopreempt, unicast_peer, garp settings, vrrp_strict</a></li>
+      <li><a href="https://github.com/acassen/keepalived/blob/v2.4.3/keepalived/vrrp/vrrp.c">keepalived 2.4.3 source: vrrp.c (state change log messages)</a></li>
+      <li><a href="https://github.com/patroni/patroni/blob/v4.1.5/docs/rest_api.rst">Patroni: REST API health check endpoints</a></li>
+      <li><a href="https://github.com/patroni/patroni/blob/v4.1.5/docs/dcs_failsafe_mode.rst">Patroni: DCS failsafe mode (demotion when the leader lock can't be updated)</a></li>
+      <li><a href="https://github.com/patroni/patroni/blob/v4.1.5/docs/dynamic_configuration.rst">Patroni: dynamic configuration (ttl, loop_wait, retry_timeout)</a></li>
+      <li><a href="https://github.com/firewalld/firewalld/blob/master/doc/xml/firewall-cmd.xml.in">firewall-cmd manual: --add-protocol</a></li>
+      <li><a href="https://www.rfc-editor.org/rfc/rfc5798">RFC 5798: Virtual Router Redundancy Protocol version 3</a></li>
+    </ul>
+
+<div class="cta-box">
+<h3>Try the partition on a lab before you try it in production</h3>
+<p>The Twinhull HA Kit for PostgreSQL generates the HAProxy and keepalived configuration for every node from one cluster file, and includes a one-machine 3-node lab and a failover drill, so you can cut the network and watch what your VIP does.</p>
+<a class="btn btn-primary" href="../index.html">See the kit</a>
+</div>
+    <div class="signup" id="field-notes">
+  <div>
+    <h3>Twinhull field notes</h3>
+    <p class="muted">One tested Patroni fix or measurement a month, like the articles here. No spam; unsubscribe in one click.</p>
+  </div>
+  <form class="signup-form" action="https://twinhull-delivery.young-snowflake-058a.workers.dev/subscribe" method="post">
+    <label class="sr-only" for="su-email">Email address</label>
+    <input id="su-email" type="email" name="email" required autocomplete="email" maxlength="254" placeholder="you@company.com">
+    <div class="hp" aria-hidden="true"><label>Leave this empty <input type="text" name="website" tabindex="-1" autocomplete="off"></label></div>
+    <button class="btn btn-primary" type="submit">Subscribe</button>
+    <p class="signup-msg small" role="status" aria-live="polite"></p>
+  </form>
+</div>
+  </div>
+</article>
+
+</main>
+<footer class="site-footer">
+  <div class="wrap">
+    <div>© 2026 Twinhull · Tested high availability for PostgreSQL<br>
+    <span class="small">PostgreSQL is a registered trademark of the PostgreSQL Community Association. Twinhull is not affiliated with or endorsed by it.</span></div>
+    <nav aria-label="Legal">
+      <a href="../legal/terms.html">Terms</a>
+      <a href="../legal/privacy.html">Privacy</a>
+      <a href="../legal/refund.html">Refunds</a>
+      <a href="mailto:support@twinhullhq.com">support@twinhullhq.com</a>
+    </nav>
+  </div>
+</footer>
+</body>
+</html>
